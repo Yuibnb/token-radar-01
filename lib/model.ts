@@ -456,7 +456,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, od
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => {
-    const econ = farmEconomics(s.implied, capitalFor(s.p), holdDaysFor(s.age));
+    const econ = farmEconomics(s.implied, capitalFor(s.p, s.tokenOdds), holdDaysFor(s.age));
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -490,7 +490,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, od
         age_days: s.age,
         implied_ratio: s.ratio,
       },
-      farm_steps: farmSteps(s.p, s.age).map(stepText),
+      farm_steps: farmSteps(s.p, s.age, s.tokenOdds).map(stepText),
     };
   });
 }
@@ -506,11 +506,30 @@ function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
-function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
-  return 50;
+// Typical first-transaction gas on the protocol's main chain, from the chain
+// name in the snapshot: L2s and Solana are cents, Ethereum mainnet is dollars.
+function gasFor(chain: string): string {
+  const c = chain.toLowerCase();
+  if (c.includes('solana')) return 'under $0.05';
+  if (c.includes('polygon') || c.includes('matic')) return '$0.02-0.10';
+  if (c.includes('bsc') || c.includes('bnb')) return '$0.20-0.60';
+  if (c.includes('arbitrum') || c.includes('base') || c.includes('optimism') || c.includes('zksync') || c.includes('linea') || c.includes('scroll')) return '$0.40-1.20';
+  if (c.includes('avalanche')) return '$0.80-2.00';
+  if (c.includes('ethereum') || c === 'eth') return '$6-12';
+  return '$1-5';
+}
+
+// Position size from the snapshot's own numbers: bigger TVL means a deeper,
+// safer farm, and a higher token-odds estimate justifies a larger ticket.
+// Rounded to a clean number so the plan reads like a real order.
+function capitalFor(p: SnapshotProtocol, odds: number): number {
+  let base: number;
+  if (p.tvl_usd >= 5_000_000_000) base = 250;
+  else if (p.tvl_usd >= 1_000_000_000) base = 150;
+  else if (p.tvl_usd >= 100_000_000) base = 100;
+  else base = 50;
+  const scaled = Math.round((base * (0.5 + odds)) / 10) * 10;
+  return Math.max(25, Math.min(500, scaled));
 }
 
 function holdDaysFor(age: number | null): number {
@@ -520,33 +539,45 @@ function holdDaysFor(age: number | null): number {
   return 30;
 }
 
+// The main qualifying action, named with the concrete instrument the category
+// implies (supply market, LP pool, vault, margin account...) on the
+// protocol's own main chain.
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Supply $${capital} of USDC to ${name} on ${chain} and keep the position open.`;
-  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return `Provide $${capital} of liquidity to ${name}'s main pool on ${chain} and keep the position open.`;
-  if (c.includes('bridge')) return `Bridge $${capital} of USDC to ${chain} through ${name} and use the bridged funds in its app.`;
-  if (c.includes('staking') || c.includes('restak')) return `Stake $${capital} of the chain's staking asset through ${name} and keep the receipt.`;
-  if (c.includes('perpetual') || c.includes('derivative')) return `Deposit $${capital} of USDC as margin on ${name} and open one small hedge.`;
-  if (c.includes('prediction')) return `Fund $${capital} and place one market position on ${name}.`;
-  if (c.includes('curator') || c.includes('allocator')) return `Deposit $${capital} into a ${name} vault on ${chain} and keep the shares.`;
-  if (c.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${name} on ${chain}.`;
-  if (c.includes('rwa')) return `Mint $${capital} of the protocol's yield asset on ${chain} and hold it.`;
-  if (c.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy.`;
-  return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Supply $${capital} of USDC in ${name}'s USDC supply market on ${chain} and keep the position open.`;
+  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return `Provide $${capital} of liquidity to ${name}'s USDC-stablecoin pool on ${chain} and keep the LP position open.`;
+  if (c.includes('bridge')) return `Bridge $${capital} of USDC to ${chain} through ${name} and make one deposit in its app so the bridge is used.`;
+  if (c.includes('staking') || c.includes('restak')) return `Stake $${capital} of the chain's staking asset through ${name} on ${chain} and keep the receipt token.`;
+  if (c.includes('perpetual') || c.includes('derivative')) return `Deposit $${capital} of USDC as margin on ${name} on ${chain} and open one small position with 2x max leverage.`;
+  if (c.includes('prediction')) return `Fund $${capital} of USDC on ${name} and place one position in a market with over $100k of volume.`;
+  if (c.includes('curator') || c.includes('allocator')) return `Deposit $${capital} into ${name}'s highest-TVL vault on ${chain} and keep the vault shares.`;
+  if (c.includes('stable')) return `Mint $${capital} of the stable asset through ${name} on ${chain} against $${capital * 2} of collateral.`;
+  if (c.includes('rwa')) return `Mint $${capital} of the protocol's yield-bearing asset on ${chain} and hold it in the wallet.`;
+  if (c.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy active.`;
+  return `Deposit $${capital} of USDC into ${name}'s main market on ${chain} and keep the position open.`;
 }
 
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, odds: number): FarmStep[] {
   const chain = chainOf(p);
-  const capital = capitalFor(p);
+  const capital = capitalFor(p, odds);
   const hold = holdDaysFor(age);
+  const gas = gasFor(chain);
+  // A monitoring trigger derived from the snapshot's own 7d change: review the
+  // position if the weekly trend drops 5 points below its current level.
+  const trend = p.change_7d === null ? null : Math.floor((p.change_7d - 5) * 10) / 10;
   return [
-    { text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`, cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-    { text: actionFor(p, capital, chain), cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`, time: '15 minutes to set up' },
-    { text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`, cost: 'about $2 of gas a week', time: '10 minutes a week' },
-    { text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`, cost: `the $${capital} stays in the position`, time: `${hold} days` },
-    { text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`, cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-    { text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`, cost: 'nothing but the log', time: '5 minutes' },
+    { text: `Use a fresh wallet that holds only the farm budget, and keep its seed phrase offline; never reuse an address that already holds other assets.`, cost: `under ${gas} for the first transaction on ${chain}`, time: '5 minutes' },
+    { text: `Open ${p.name} only through its official link, connect the wallet, and approve the one contract the app asks for.`, cost: `about ${gas} of gas for the approval`, time: '5 minutes' },
+    { text: actionFor(p, capital, chain), cost: `$${capital} of capital plus about ${gas} of gas`, time: '15 minutes to set up' },
+    { text: `Add a second qualifying position of $${Math.max(25, Math.round(capital / 2))} in a different market or vault of ${p.name} so one bad pool cannot wipe the whole farm.`, cost: `$${Math.max(25, Math.round(capital / 2))} of capital plus about ${gas} of gas`, time: '10 minutes' },
+    { text: `Make one small qualifying action each week (deposit, borrow, swap or vote) so the wallet stays active across snapshots.`, cost: `about ${gas} of gas a week`, time: '10 minutes a week' },
+    ...(trend === null
+      ? [{ text: `Check ${p.name}'s TVL and the 7-day change on the analytics page every week; if the trend turns sharply negative, shrink the position before the next snapshot.`, cost: 'no cost, just monitoring', time: '10 minutes a week' }]
+      : [{ text: `Check ${p.name}'s 7-day TVL change every week (currently ${p.change_7d}%); if it drops below ${trend}%, cut the position in half before the next snapshot.`, cost: 'no cost, just monitoring', time: '10 minutes a week' }]),
+    { text: `Hold both positions for at least ${hold} days so the activity is counted in more than one snapshot window.`, cost: `the $${capital} stays in the position`, time: `${hold} days` },
+    { text: `When a token or points program is announced, open the protocol's own rewards page from its published link and claim only there; never pay a fee to claim.`, cost: 'no fee to check or claim', time: '10 minutes at claim time' },
+    { text: `Write the wallet address, dates, amounts and every transaction hash in a farm log, so you can repeat the farm or unwind it in one sitting.`, cost: 'nothing but the log', time: '5 minutes' },
   ];
 }
 
