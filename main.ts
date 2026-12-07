@@ -68,6 +68,14 @@ for (const name of shots) {
     process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
     process.exit(1);
   }
+  if (!/\.(png|jpe?g)$/i.test(name)) {
+    process.stderr.write(`token radar: screenshots/${name}: only PNG/JPEG images count as screenshots\n`);
+    process.exit(1);
+  }
+  if (statSync(join(out, 'screenshots', name)).size > SCREENSHOT_CAPS.max_bytes) {
+    process.stderr.write(`token radar: screenshots/${name}: over the ${SCREENSHOT_CAPS.max_bytes} byte cap\n`);
+    process.exit(1);
+  }
 }
 
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
