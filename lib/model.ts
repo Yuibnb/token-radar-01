@@ -17,7 +17,14 @@
 // 0.6..1.0 over 1095 days, unknown age = 365 days.
 // The implied ratio is capped at 0.02..0.60 of TVL so a tiny protocol
 // is never priced above 60% of its TVL and a giant one never below 2%.
-// No protocol name is ever special-cased: one function scores every row.
+// Implied value is an expected value: the figure above times the token
+// odds, the share of same-age peers in this snapshot that do record a
+// token (Laplace-smoothed per age bucket, bucket edges 365/730/1095
+// days, unknown age falls back to the overall rate). Each row also
+// carries the P25..P75 range of the leave-one-out residuals and a
+// net-of-fees farm figure (implied minus gas, divided by the hours the
+// farm plan takes). No protocol name is ever special-cased: one
+// function scores every row.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -52,6 +59,8 @@ export interface ModelConstants {
   unknown_age_days: number;
   ratio_min: number;
   ratio_max: number;
+  odds_alpha: number;
+  odds_bucket_edges: number[];
 }
 
 export const MODEL: ModelConstants = {
@@ -66,6 +75,8 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
   ratio_min: 0.02,
   ratio_max: 0.6,
+  odds_alpha: 2,
+  odds_bucket_edges: [365, 730, 1095],
 };
 
 export const MODEL_VERSION = 'radar-2';
@@ -89,6 +100,15 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  token_odds: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
+  rank_low: number;
+  rank_high: number;
+  farm_cost_usd: number;
+  farm_hours: number;
+  net_usd: number;
+  net_per_hour: number;
   model: {
     log_intercept: number;
     log_slope: number;
@@ -113,6 +133,13 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  token_odds: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
+  rank_low: number;
+  rank_high: number;
+  net_usd: number;
+  net_per_hour: number;
   growth_multiplier: number;
   maturity_multiplier: number;
 }
@@ -133,8 +160,27 @@ export interface Validation {
   regression_mean_log_error: number;
   flat_median_log_error: number;
   flat_mean_log_error: number;
+  range_low_mult: number;
+  range_high_mult: number;
+  range_coverage: number;
+  odds_brier: number;
+  odds_brier_baseline: number;
   log_slope: number;
   log_intercept: number;
+}
+
+export interface OddsTable {
+  alpha: number;
+  bucket_edges: number[];
+  rates: number[];
+  overall: number;
+}
+
+export interface Accounting {
+  total: number;
+  ranked: number;
+  live: number;
+  set_aside: number;
 }
 
 export interface RadarData {
@@ -144,9 +190,13 @@ export interface RadarData {
   model: ModelConstants;
   model_version: string;
   watchlist_size: number;
+  watchlist_slugs: string[];
   board_size: number;
   early_size: number;
   live_size: number;
+  odds: OddsTable;
+  accounting: Accounting;
+  bootstrap_refits: number;
   validation: Validation;
   rows: RadarRow[];
   live: LiveRow[];
@@ -167,19 +217,113 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-export function impliedValue(p: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null; ratio: number } {
+export function bucketOf(age: number | null, edges: number[]): number {
+  if (age === null) return edges.length;
+  let b = 0;
+  while (b < edges.length && age >= edges[b]!) b++;
+  return b;
+}
+
+// Token odds: the Laplace-smoothed share of protocols in each no-token
+// age bucket that do record a token in this snapshot. Unknown age uses
+// the overall rate. Computed once per snapshot, never per protocol name.
+export function oddsTable(snapshot: Snapshot, model: ModelConstants): OddsTable {
+  const n = model.odds_bucket_edges.length + 1;
+  const counts = new Array<number>(n).fill(0);
+  const tokens = new Array<number>(n).fill(0);
+  let total = 0;
+  let totalTokens = 0;
+  for (const p of snapshot.protocols) {
+    const b = bucketOf(ageDays(snapshot.as_of, p.listed_at), model.odds_bucket_edges);
+    counts[b]!++;
+    total++;
+    if (!isPreToken(p)) { tokens[b]!++; totalTokens++; }
+  }
+  const a = model.odds_alpha;
+  const rates = counts.map((c, i) => (tokens[i]! + a) / (c + 2 * a));
+  return { alpha: a, bucket_edges: model.odds_bucket_edges, rates, overall: (totalTokens + a) / (total + 2 * a) };
+}
+
+export function oddsFor(p: SnapshotProtocol, asOf: string, odds: OddsTable): number {
+  return odds.rates[bucketOf(ageDays(asOf, p.listed_at), odds.bucket_edges)]!;
+}
+
+function rawImplied(tvl: number, growthPct: number, ageForModel: number, odds: number, intercept: number, slope: number, model: ModelConstants): number {
+  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
+  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  let implied = Math.exp(intercept + slope * Math.log(Math.max(1, tvl))) * growthMult * maturityMult * odds;
+  const ratio = implied / Math.max(1, tvl);
+  if (ratio > model.ratio_max) implied = tvl * model.ratio_max;
+  if (ratio < model.ratio_min) implied = tvl * model.ratio_min;
+  return implied;
+}
+
+export function impliedValue(p: SnapshotProtocol, asOf: string, model: ModelConstants, odds: number): { implied: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null; ratio: number; tokenOdds: number } {
   const age = ageDays(asOf, p.listed_at);
   const rawGrowth = typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0;
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const ageForModel = age ?? model.unknown_age_days;
   const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const base = Math.exp(model.log_intercept) * Math.pow(Math.max(1, p.tvl_usd), model.log_slope);
-  let implied = base * growthMult * maturityMult;
-  let ratio = implied / Math.max(1, p.tvl_usd);
-  if (ratio > model.ratio_max) { implied = p.tvl_usd * model.ratio_max; ratio = model.ratio_max; }
-  if (ratio < model.ratio_min) { implied = p.tvl_usd * model.ratio_min; ratio = model.ratio_min; }
-  return { implied: Math.max(1, Math.round(implied)), growthPct, growthMult, maturityMult, age, ratio: round4(ratio) };
+  const implied = rawImplied(p.tvl_usd, growthPct, ageForModel, odds, model.log_intercept, model.log_slope, model);
+  const ratio = implied / Math.max(1, p.tvl_usd);
+  return { implied: Math.max(1, Math.round(implied)), growthPct, growthMult, maturityMult, age, ratio: round4(ratio), tokenOdds: round4(odds) };
+}
+
+export function farmEconomics(implied: number, capital: number, hold: number): { cost_usd: number; hours: number; net_usd: number; net_per_hour: number } {
+  const weeks = Math.max(1, Math.round(hold / 7));
+  const cost = (capital >= 150 ? 8 : 4) + 2 * weeks;
+  const hours = 0.25 + weeks * (10 / 60) + 0.25 + 5 / 60;
+  const net = implied - cost;
+  return { cost_usd: Math.round(cost), hours: round4(hours), net_usd: Math.max(1, Math.round(net)), net_per_hour: round4(net / hours) };
+}
+
+const BOOTSTRAP_REFITS = 200;
+
+function mulberry32(seed: number): () => number {
+  let t = seed >>> 0;
+  return () => {
+    t += 0x6d2b79f5;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Rank stability: refit the regression on 200 seeded bootstrap resamples
+// of the live set and record each board row's best and worst rank.
+export function bootstrapRanks(snapshot: Snapshot, model: ModelConstants, board: BoardRow[]): Map<string, [number, number]> {
+  const live = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const out = new Map<string, [number, number]>();
+  for (const r of board) out.set(r.slug, [r.rank, r.rank]);
+  if (live.length < 2) return out;
+  const rng = mulberry32(0xc0ffee);
+  for (let it = 0; it < BOOTSTRAP_REFITS; it++) {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i < live.length; i++) {
+      const p = live[Math.floor(rng() * live.length)]!;
+      xs.push(Math.log(p.tvl_usd));
+      ys.push(Math.log(p.mcap_usd as number));
+    }
+    const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+    const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < xs.length; i++) { num += (xs[i]! - mx) * (ys[i]! - my); den += (xs[i]! - mx) ** 2; }
+    const slope = den === 0 ? model.log_slope : num / den;
+    const inter = my - slope * mx;
+    const scored = board.map((r) => ({
+      slug: r.slug,
+      implied: rawImplied(r.tvl_usd, Math.min(model.growth_cap, Math.max(model.growth_floor, r.change_7d ?? 0)), r.age_days ?? model.unknown_age_days, r.token_odds, inter, slope, model),
+    }));
+    scored.sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+    scored.forEach((s, i) => {
+      const cur = out.get(s.slug)!;
+      out.set(s.slug, [Math.min(cur[0], i + 1), Math.max(cur[1], i + 1)]);
+    });
+  }
+  return out;
 }
 
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -217,6 +361,7 @@ export function validateModel(snapshot: Snapshot, model: ModelConstants): Valida
   const live = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   const regErrs: number[] = [];
   const flatErrs: number[] = [];
+  const residuals: number[] = [];
   for (const p of live) {
     const peers = live.filter((q) => q !== p);
     const xs = peers.map((q) => Math.log(q.tvl_usd));
@@ -228,23 +373,72 @@ export function validateModel(snapshot: Snapshot, model: ModelConstants): Valida
     const slope = den === 0 ? model.log_slope : num / den;
     const inter = my - slope * mx;
     const pred = Math.exp(inter + slope * Math.log(p.tvl_usd));
-    regErrs.push(Math.abs(Math.log(pred / (p.mcap_usd as number))));
+    const res = Math.log(pred / (p.mcap_usd as number));
+    residuals.push(res);
+    regErrs.push(Math.abs(res));
     flatErrs.push(Math.abs(Math.log((p.tvl_usd * 0.25) / (p.mcap_usd as number))));
   }
   const median = (a: number[]): number => { const s = [...a].sort((x, y) => x - y); return s.length % 2 ? s[(s.length - 1) / 2]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2; };
   const mean = (a: number[]): number => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+  const quantile = (a: number[], q: number): number => {
+    const s = [...a].sort((x, y) => x - y);
+    if (s.length === 0) return 1;
+    const pos = (s.length - 1) * q;
+    const lo = Math.floor(pos);
+    const hi = Math.ceil(pos);
+    return s[lo]! + (s[hi]! - s[lo]!) * (pos - lo);
+  };
+  const rangeLow = Math.exp(quantile(residuals, 0.25));
+  const rangeHigh = Math.exp(quantile(residuals, 0.75));
+  let covered = 0;
+  for (const r of residuals) {
+    const actualOverPred = Math.exp(-r);
+    if (actualOverPred >= rangeLow && actualOverPred <= rangeHigh) covered++;
+  }
+  // Leave-one-out Brier score of the age-bucket token odds against each
+  // protocol's actual token record, versus the global base rate.
+  const edges = model.odds_bucket_edges;
+  const nB = edges.length + 1;
+  const counts = new Array<number>(nB).fill(0);
+  const tokens = new Array<number>(nB).fill(0);
+  let total = 0;
+  let totalTokens = 0;
+  const rows: { y: number; b: number }[] = [];
+  for (const p of snapshot.protocols) {
+    const y = isPreToken(p) ? 0 : 1;
+    const b = bucketOf(ageDays(snapshot.as_of, p.listed_at), edges);
+    counts[b]!++;
+    tokens[b]! += y;
+    total++;
+    totalTokens += y;
+    rows.push({ y, b });
+  }
+  const a = model.odds_alpha;
+  let brier = 0;
+  let brierBase = 0;
+  for (const r of rows) {
+    const pred = (tokens[r.b]! - r.y + a) / (counts[r.b]! - 1 + 2 * a);
+    const base = (totalTokens - r.y + a) / (total - 1 + 2 * a);
+    brier += (pred - r.y) ** 2;
+    brierBase += (base - r.y) ** 2;
+  }
   return {
     live_count: live.length,
     regression_median_log_error: round4(median(regErrs)),
     regression_mean_log_error: round4(mean(regErrs)),
     flat_median_log_error: round4(median(flatErrs)),
     flat_mean_log_error: round4(mean(flatErrs)),
+    range_low_mult: round4(rangeLow),
+    range_high_mult: round4(rangeHigh),
+    range_coverage: round4(covered / Math.max(1, live.length)),
+    odds_brier: round4(brier / Math.max(1, rows.length)),
+    odds_brier_baseline: round4(brierBase / Math.max(1, rows.length)),
     log_slope: model.log_slope,
     log_intercept: model.log_intercept,
   };
 }
 
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, odds: OddsTable = oddsTable(snapshot, model), validation: Validation = validateModel(snapshot, model)): BoardRow[] {
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   for (const slug of snapshot.watchlist) {
@@ -257,36 +451,48 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model);
+    const v = impliedValue(p, snapshot.as_of, model, oddsFor(p, snapshot.as_of, odds));
     return { p, ...v };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    mcap_usd: s.p.mcap_usd,
-    listed_at: s.p.listed_at,
-    gecko_id: s.p.gecko_id,
-    symbol: s.p.symbol,
-    token_status: 'pre-token',
-    age_days: s.age,
-    implied_value_usd: s.implied,
-    model: {
-      log_intercept: model.log_intercept,
-      log_slope: model.log_slope,
-      growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
+  return scored.map((s, i) => {
+    const econ = farmEconomics(s.implied, capitalFor(s.p), holdDaysFor(s.age));
+    return {
+      rank: i + 1,
+      slug: s.p.slug,
+      name: s.p.name,
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      mcap_usd: s.p.mcap_usd,
+      listed_at: s.p.listed_at,
+      gecko_id: s.p.gecko_id,
+      symbol: s.p.symbol,
+      token_status: 'pre-token',
       age_days: s.age,
-      implied_ratio: s.ratio,
-    },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
-  }));
+      implied_value_usd: s.implied,
+      token_odds: s.tokenOdds,
+      implied_low_usd: Math.max(1, Math.round(s.implied * validation.range_low_mult)),
+      implied_high_usd: Math.max(1, Math.round(s.implied * validation.range_high_mult)),
+      rank_low: i + 1,
+      rank_high: i + 1,
+      farm_cost_usd: econ.cost_usd,
+      farm_hours: econ.hours,
+      net_usd: econ.net_usd,
+      net_per_hour: econ.net_per_hour,
+      model: {
+        log_intercept: model.log_intercept,
+        log_slope: model.log_slope,
+        growth_pct: s.growthPct,
+        growth_multiplier: round4(s.growthMult),
+        maturity_multiplier: round4(s.maturityMult),
+        age_days: s.age,
+        implied_ratio: s.ratio,
+      },
+      farm_steps: farmSteps(s.p, s.age).map(stepText),
+    };
+  });
 }
 
 export function stepText(step: FarmStep): string {
@@ -356,20 +562,35 @@ export function radarRow(row: BoardRow): RadarRow {
   return {
     rank: row.rank, slug: row.slug, name: row.name, category: row.category, chains: row.chains,
     tvl_usd: row.tvl_usd, change_7d: row.change_7d, mcap_usd: row.mcap_usd, listed_at: row.listed_at,
-    age_days: row.age_days, implied_value_usd: row.implied_value_usd,
+    age_days: row.age_days, implied_value_usd: row.implied_value_usd, token_odds: row.token_odds,
+    implied_low_usd: row.implied_low_usd, implied_high_usd: row.implied_high_usd,
+    rank_low: row.rank_low, rank_high: row.rank_high, net_usd: row.net_usd, net_per_hour: row.net_per_hour,
     growth_multiplier: row.model.growth_multiplier, maturity_multiplier: row.model.maturity_multiplier,
   };
 }
 
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const odds = oddsTable(snapshot, model);
+  const validation = validateModel(snapshot, model);
+  const board = buildBoard(snapshot, model, odds, validation);
+  const index = bySlug(snapshot.protocols);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const ranges = bootstrapRanks(snapshot, model, board);
+  for (const r of board) {
+    const range = ranges.get(r.slug) ?? [r.rank, r.rank];
+    r.rank_low = range[0];
+    r.rank_high = range[1];
+  }
+  const liveCount = snapshot.protocols.filter((p) => !isPreToken(p)).length;
   const radar: RadarData = {
     as_of: snapshot.as_of, source: snapshot.source, floor_usd: snapshot.floor_usd,
     model, model_version: MODEL_VERSION, watchlist_size: snapshot.watchlist.length,
+    watchlist_slugs: snapshot.watchlist.filter((s) => index.has(s)),
     board_size: board.length, early_size: early, live_size: live.length,
-    validation: validateModel(snapshot, model),
+    odds, bootstrap_refits: BOOTSTRAP_REFITS,
+    accounting: { total: snapshot.protocols.length, ranked: board.length, live: liveCount, set_aside: snapshot.protocols.length - board.length - liveCount },
+    validation,
     rows: board.map(radarRow), live,
   };
   return { board, radar };
