@@ -1,5 +1,11 @@
 # Token Radar (radar-2)
 
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/Yuibnb/token-radar-01/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/Yuibnb/token-radar-01/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+
+Entered in [make.fun](https://make.fun/bounty/token-radar-01)'s "Build the best token launch radar" bounty ($1,325 in USDC).
+
 A bounty entry: a static dashboard that ranks pre-token DeFi protocols by
 model-implied token value and shows a farm plan for each one. Node 22,
 standard library only, no build step, no network calls from the page.
@@ -72,3 +78,7 @@ WBTC, Binance staked ETH and big exchanges in; this one does not.
 
 Open `out1/dashboard/index.html` (with `out1/data.js` beside it) in a
 browser to view the dashboard; it makes no network requests.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=fanya7373&utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
